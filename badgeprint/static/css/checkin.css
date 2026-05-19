@@ -4,6 +4,16 @@ body {
     margin: 20px;
 }
 
+.checkin-page {
+    margin-top: 60px;
+}
+
+@media (max-width: 767px) {
+    .checkin-page {
+        margin-top: 70px;
+    }
+}
+
 h1 {
     color: #333;
 }

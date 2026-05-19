@@ -17,8 +17,11 @@ class ParticipantSerializer(serializers.ModelSerializer):
         read_only_fields = ['id', 'create_time', 'update_time']
 
     def validate(self, data):
-        if not data.get('first_name'):
+        if 'first_name' in data and not data.get('first_name'):
             raise serializers.ValidationError({"first_name": "First name is required"})
-        if data.get('status') and data['status'] not in ['Attending', 'Attended']:
+        if data.get('status') and data['status'] not in [
+            Participant.STATUS_ATTENDING,
+            Participant.STATUS_ATTENDED,
+        ]:
             raise serializers.ValidationError({"status": "Invalid status value"})
         return data

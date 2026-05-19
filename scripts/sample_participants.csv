@@ -1,0 +1,21 @@
+first_name,last_name,email,phone,company,ticket_type,code,status,other
+Alice,Ng,alice.ng@example.com,+8525550101,Citers Labs,Standard,CITERS26-0001,Attending,VIP guest
+Brian,Chan,brian.chan@example.com,+8525550102,Open Source HK,Standard,CITERS26-0002,Attending,
+Carmen,Lee,carmen.lee@example.com,+8525550103,Cloud Nine,Speaker,CITERS26-0003,Attended,Keynote speaker
+David,Wong,david.wong@example.com,+8525550104,Data Harbor,Student,CITERS26-0004,,Needs wheelchair access
+Eva,Lam,eva.lam@example.com,+8525550105,TechBridge,Standard,CITERS26-0005,Attending,Vegetarian
+Felix,Cheung,felix.cheung@example.com,+8525550106,ByteWorks,Standard,CITERS26-0006,Attending,
+Grace,Yu,grace.yu@example.com,+8525550107,Northwind AI,Speaker,CITERS26-0007,Attending,Panelist
+Henry,Lo,henry.lo@example.com,+8525550108,Quantum Delta,Student,CITERS26-0008,Attending,
+Irene,Chow,irene.chow@example.com,+8525550109,Green Field,Standard,CITERS26-0009,Attended,
+Jason,Tam,jason.tam@example.com,+8525550110,Oceanic Systems,Standard,CITERS26-0010,Attending,
+Karen,Ho,karen.ho@example.com,+8525550111,Urban Labs,Speaker,CITERS26-0011,Attending,Workshop host
+Leo,Fong,leo.fong@example.com,+8525550112,Silverline,Student,CITERS26-0012,Attending,
+Mandy,Szeto,mandy.szeto@example.com,+8525550113,Blue Harbor,Standard,CITERS26-0013,Attending,
+Nelson,Poon,nelson.poon@example.com,+8525550114,Atlas Cloud,Standard,CITERS26-0014,Attended,
+Olivia,Leung,olivia.leung@example.com,+8525550115,Nova Devices,Standard,CITERS26-0015,Attending,
+Patrick,Tsang,patrick.tsang@example.com,+8525550116,Core Insight,Student,CITERS26-0016,Attending,
+Queenie,Lai,queenie.lai@example.com,+8525550117,EventWave,Speaker,CITERS26-0017,Attending,Fireside chat
+Raymond,Ma,raymond.ma@example.com,+8525550118,FinEdge,Standard,CITERS26-0018,,Late arrival
+Sophie,Kwok,sophie.kwok@example.com,+8525550119,MetroTech,Standard,CITERS26-0019,Attending,
+Terence,Au,terence.au@example.com,+8525550120,Open Fabric,Student,CITERS26-0020,Attending,

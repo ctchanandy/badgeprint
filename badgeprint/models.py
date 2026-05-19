@@ -88,6 +88,13 @@ class UserPrinter(models.Model):
 
 
 class Participant(models.Model):
+    STATUS_ATTENDING = 'Attending'
+    STATUS_ATTENDED = 'Attended'
+    STATUS_CHOICES = (
+        (STATUS_ATTENDING, 'Attending'),
+        (STATUS_ATTENDED, 'Attended'),
+    )
+
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
     event = models.ForeignKey(Event, verbose_name='Event', on_delete=models.CASCADE)
     user = models.ForeignKey(User, verbose_name='User', null=True, blank=True, on_delete=models.SET_NULL)
@@ -97,7 +104,7 @@ class Participant(models.Model):
     company = models.CharField(verbose_name='Company Name', max_length=80, null=True, blank=True)
     phone = models.CharField(verbose_name='Phone', max_length=60, null=True, blank=True)
     email = models.EmailField(verbose_name='Email', null=True, blank=True)
-    status = models.CharField(verbose_name='Status', max_length=10, default="Attending")
+    status = models.CharField(verbose_name='Status', max_length=10, default=STATUS_ATTENDING)
     ticket_type = models.CharField(verbose_name='Ticket Type', max_length=60, null=True, blank=True)
     other = models.TextField(verbose_name="Others", null=True, blank=True)
     create_time = models.DateTimeField(verbose_name='Create Time', auto_now_add=True)

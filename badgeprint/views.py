@@ -1,13 +1,14 @@
 from django.shortcuts import render, redirect, Http404
 from django.http import HttpResponse, HttpResponseRedirect, JsonResponse
 from django.core.cache import cache
-from django.core.exceptions import ObjectDoesNotExist
+from django.core.exceptions import ObjectDoesNotExist, ValidationError
 from django.conf import settings
 from django.contrib import messages
 from django.contrib.auth.decorators import login_required
 from django.contrib.auth.forms import UserCreationForm
 from django.contrib.auth.models import User
 from django.contrib.auth import authenticate, login, logout
+from django.db import transaction
 from django.db.models import Q
 from django.urls import reverse
 from django.views.decorators.csrf import csrf_exempt
@@ -18,7 +19,40 @@ from .models import Community, Event, Printer, PrinterUser, Participant, Service
 from .lib.labelprint import print_text, send_raster_file_to_printer
 from .lib.brotherql import BrotherQLPrinter
 from .serializers import ParticipantSerializer, PrinterSerializer
-import json, os, requests, uuid
+import json, os, requests, uuid, time
+
+
+def _get_user_printer(user, ticket_type=None):
+    printer_user = None
+    if ticket_type:
+        printer_user = PrinterUser.objects.filter(user=user, ticket_type=ticket_type).first()
+    if not printer_user:
+        printer_user = PrinterUser.objects.filter(user=user).first()
+    return printer_user.printer if printer_user else None
+
+
+def _is_truthy(value):
+    if isinstance(value, bool):
+        return value
+    if value is None:
+        return False
+    if isinstance(value, (int, float)):
+        return value != 0
+    return str(value).strip().lower() in ('1', 'true', 'yes', 'y', 'on')
+
+
+def _media_artifact_paths(code, label):
+    media_url_prefix = str(settings.MEDIA_URL).strip('/')
+    png_file_path = f"{settings.MEDIA_ROOT}/badgeprint/labels/{code}-{label}.png"
+    raster_file_path = f"{settings.MEDIA_ROOT}/badgeprint/labels/{code}-{label}.raster"
+    png_url = f"/{media_url_prefix}/badgeprint/labels/{code}-{label}.png"
+    raster_url = f"/{media_url_prefix}/badgeprint/labels/{code}-{label}.raster"
+    return {
+        'png_file_path': png_file_path,
+        'raster_file_path': raster_file_path,
+        'png_url': png_url,
+        'raster_url': raster_url,
+    }
 
 def list_all_event(request):
     # List all events
@@ -94,7 +128,7 @@ def json_event_participant(request, event_id):
     if request.user.is_authenticated:
         item_list = Participant.objects.filter(event=event_id).order_by('first_name')
         total = item_list.count()
-        attended = item_list.filter(status='Attended').count()
+        attended = item_list.filter(status=Participant.STATUS_ATTENDED).count()
         json_items = {'total': total, 'attended': attended, 'data': []}
         for i in item_list:
             json_item = dict()
@@ -119,7 +153,7 @@ def json_event_stats(request, event_id):
     if request.user.is_authenticated:
         item_list = Participant.objects.filter(event=event_id).order_by('first_name')
         total = item_list.count()
-        attended = item_list.filter(status='Attended').count()
+        attended = item_list.filter(status=Participant.STATUS_ATTENDED).count()
         json_items = {'total': total, 'attended': attended}
         return JsonResponse(json_items)
     else:
@@ -130,7 +164,7 @@ def event_checkinreset(request, event_id):
     if request.user.is_authenticated:
         participant_list = Participant.objects.filter(event=event_id)
         for participant in participant_list:
-            participant.status = "Attending"
+            participant.status = Participant.STATUS_ATTENDING
             participant.save()
         return HttpResponseRedirect('/')
     else:
@@ -143,8 +177,8 @@ def print_participant_label(request, participant_id):
         participant = Participant.objects.get(id=participant_id)
         # Additional: marking participant
         description = f'For {participant} in {participant.event}.'
-        if participant.status != 'Attended':
-            participant.status = 'Attended'
+        if participant.status != Participant.STATUS_ATTENDED:
+            participant.status = Participant.STATUS_ATTENDED
             participant.save()
             metadata = {
                 'event_id': participant.event.id,
@@ -162,10 +196,10 @@ def print_participant_label(request, participant_id):
         service = Service(title='Badge print', description=description, metadata=metadata)
         service.save()
         # Print to label printer
-        try:
-            printer = PrinterUser.objects.filter(user=request.user, ticket_type=participant.ticket_type)[0].printer
-        except IndexError:
-            printer = PrinterUser.objects.filter(user=request.user)[0].printer
+        printer = _get_user_printer(request.user, participant.ticket_type)
+        if not printer:
+            messages.error(request, 'No printer configured for your account.')
+            return HttpResponseRedirect(reverse('get_my_event', kwargs={'event_id': participant.event.id}))
         data = {
             'code': participant.code,
             'participant': participant,
@@ -184,8 +218,8 @@ def print_participant_label(request, participant_id):
             'debug': printer.debug,
         }
         print_text(**data)
-        # return to list_event_participant page
-        return HttpResponseRedirect(reverse('list_event_participant', kwargs={'event_id':participant.event.id}))
+        # return to event participant list page
+        return HttpResponseRedirect(reverse('get_my_event', kwargs={'event_id': participant.event.id}))
     else:
         raise Http404("Authentication is required.")
 
@@ -198,8 +232,8 @@ def print_participant_label_api(request, participant_id):
         participant = Participant.objects.get(id=participant_id)
     # Additional: marking participant
     description = f'For {participant} in {participant.event}.'
-    if participant.status != 'Attended':
-        participant.status = 'Attended'
+    if participant.status != Participant.STATUS_ATTENDED:
+        participant.status = Participant.STATUS_ATTENDED
         participant.save()
         metadata = {
             'event_id': participant.event.id,
@@ -217,10 +251,14 @@ def print_participant_label_api(request, participant_id):
     service = Service(title='Badge print', description=description, metadata=metadata)
     service.save()
     # Print to label printer
-    try:
-        printer = PrinterUser.objects.filter(user=User(id=1), ticket_type=participant.ticket_type)[0].printer
-    except IndexError:
-        printer = PrinterUser.objects.filter(user=User(id=1))[0].printer
+    default_user = User.objects.filter(id=1).first()
+    if not default_user:
+        return JsonResponse({'status': 'no default printer user configured'}, status=404)
+
+    printer = _get_user_printer(default_user, participant.ticket_type)
+    if not printer:
+        return JsonResponse({'status': 'no printer mapping found'}, status=404)
+
     data = {
         'code': participant.code,
         'event_name': participant.event.name,
@@ -266,7 +304,7 @@ def badgeprint_logoff(request):
     return HttpResponseRedirect(reverse('badgeprint_logon'))
 
 
-def create_label(code):
+def create_label(code, printer_override=None):
     try:
         participant = Participant.objects.get(code=code)
     except Participant.DoesNotExist:
@@ -274,18 +312,20 @@ def create_label(code):
     try:
         if not participant:
             participant = Participant.objects.get(id=code)
-    except Participant.DoesNotExist:
-        return JsonResponse({'status': 'not found'})
-    printer_reload = False
-    printers = cache.get('badgeprint_printers')
-    if not printers:
-        printer_reload = True
-        if load_all_printer():
-            printers = cache.get('badgeprint_printers')
-        else:
-            status = 'no printer found.'
-    printer = printers[0]
-    print(f"printers = {printers}")
+    except (Participant.DoesNotExist, ValueError, ValidationError):
+        return {'status': 'not found'}
+    printer = printer_override
+    if not printer:
+        printer_reload = False
+        printers = cache.get('badgeprint_printers')
+        if not printers:
+            printer_reload = True
+            if load_all_printer():
+                printers = cache.get('badgeprint_printers')
+            else:
+                return {'status': 'no printer found'}
+        printer = printers[0]
+    print(f"printer = {printer}")
     data = {
         'code': participant.code,
         'participant': participant,
@@ -303,7 +343,14 @@ def create_label(code):
         'ticket_type': participant.ticket_type,
         'debug': printer['debug'],
     }
-    print_text(**data)
+    try:
+        print_result = print_text(**data)
+    except Exception as e:
+        return {'status': f'label render exception: {e}'}
+
+    if print_result is True:
+        return {'status': 'ok'}
+    return {'status': str(print_result)}
 
 def load_all_printer():
     printers = Printer.objects.all()
@@ -313,24 +360,61 @@ def load_all_printer():
     cache.set('badgeprint_printers', serializer.data, timeout=3600)
     return True
 
-def print_raster_file_by_code(code):
+def print_raster_file_by_code(code, dry_print=False, force_regenerate=False):
     printer_reload = False
     printers = cache.get('badgeprint_printers')
-    if not printers:
+    printer = None
+    if not printers or force_regenerate:
         printer_reload = True
         if load_all_printer():
             printers = cache.get('badgeprint_printers')
-        else:
-            status = 'no printer found.'
-    printer = printers[0]
-    raster_file_path = f"{settings.MEDIA_ROOT}/badgeprint/labels/{code}-{printer['label']}.raster"
-    if not os.path.exists(raster_file_path):
-        create_label(code)
-    if os.path.exists(raster_file_path):
-        status = send_raster_file_to_printer(printer['uri'], raster_file_path)
-        result = {'status': status, 'printer_reload': printer_reload}
+    if printers:
+        printer = printers[0]
+    elif dry_print:
+        # Fallback virtual profile so preview can generate PNG/raster without hardware.
+        printer = {
+            'label': '62x29',
+            'uri': 'file:///tmp/dry-print',
+            'debug': True,
+        }
     else:
-        result = {'status': 'participant not exist', 'printer_reload': printer_reload}
+        return {'status': 'no printer found.', 'printer_reload': printer_reload}
+
+    if not printer:
+        return {'status': 'no printer found.', 'printer_reload': printer_reload}
+
+    artifacts = _media_artifact_paths(code, printer['label'])
+    raster_file_path = artifacts['raster_file_path']
+    if force_regenerate or not os.path.exists(raster_file_path):
+        create_result = create_label(code, printer_override=printer)
+        if create_result.get('status') not in ('ok',):
+            return {
+                'status': create_result.get('status', 'label generation failed'),
+                'printer_reload': printer_reload,
+                'dry_print': dry_print,
+            }
+    if os.path.exists(raster_file_path):
+        if dry_print:
+            status = 'dry_print_ready'
+        else:
+            status = send_raster_file_to_printer(printer['uri'], raster_file_path)
+        result = {
+            'status': status,
+            'printer_reload': printer_reload,
+            'dry_print': dry_print,
+            'png_file_path': artifacts['png_file_path'],
+            'raster_file_path': artifacts['raster_file_path'],
+            'png_url': artifacts['png_url'],
+            'raster_url': artifacts['raster_url'],
+            'label': printer['label'],
+            'artifact_version': time.time_ns(),
+        }
+    else:
+        result = {
+            'status': 'participant not exist',
+            'printer_reload': printer_reload,
+            'dry_print': dry_print,
+        }
     return result
 
 @csrf_exempt
@@ -349,86 +433,171 @@ def config_load_printers(request):
 def print_raster_file(request):
     data = json.loads(request.body)
     code = data.get('code')
+    dry_print = _is_truthy(data.get('dry_print'))
     service_metadata = {
         'code': code,
-        'print_label': 1
+        'print_label': 1,
+        'dry_print': dry_print,
+        'force_regenerate': True,
     }
     service = Service(title='Badge Print', description=f'{code}', metadata=service_metadata)
     service.save()
-    status = print_raster_file_by_code(code)
-    return JsonResponse({'status': status['status'], 'printer_reload': status['printer_reload']})
+    result = print_raster_file_by_code(
+        code,
+        dry_print=dry_print,
+        force_regenerate=dry_print,
+    )
+    return JsonResponse(result)
+
+
+@csrf_exempt
+@api_view(['PUT'])
+def print_raster_file_preview(request):
+    data = json.loads(request.body)
+    code = data.get('code')
+    if not code:
+        return JsonResponse({'status': 'missing code'}, status=400)
+
+    service_metadata = {
+        'code': code,
+        'print_label': 1,
+        'dry_print': True,
+        'force_regenerate': True,
+    }
+    service = Service(title='Badge Print Preview', description=f'{code}', metadata=service_metadata)
+    service.save()
+    try:
+        result = print_raster_file_by_code(code, dry_print=True, force_regenerate=True)
+    except Exception as e:
+        return JsonResponse({'status': f'preview exception: {e}'}, status=500)
+    return JsonResponse(result)
 
 @api_view(['PUT'])
 def api_check_in(request):
     data = json.loads(request.body)
     code = data.get('code')
     print_label = data.get('print_label')
+    dry_print = _is_truthy(data.get('dry_print'))
+
+    if not code:
+        return JsonResponse({'status': 'missing code'}, status=400)
+
+    # First try code lookup regardless of current status so we can return
+    # a friendly "already checked in" response for repeated scans.
     try:
-        participant = Participant.objects.get(code=code, status='Attending')
+        participant = Participant.objects.get(code=code)
     except Participant.DoesNotExist:
         participant = None
+
     if not participant:
         try:
             uuid.UUID(code)
-            participant = Participant.objects.get(id=code, status='Attending')
+            participant = Participant.objects.get(id=code)
         except ValueError:
             return JsonResponse({'status': 'non valid id'}, status=404)
         except Participant.DoesNotExist:
             return JsonResponse({'status': 'not found'}, status=404)
-    participant.status = 'Attended'
-    participant.save()
+
+    if participant.status == Participant.STATUS_ATTENDED:
+        return JsonResponse({
+            'first_name': participant.first_name,
+            'last_name': participant.last_name,
+            'company': participant.company,
+            'status': 'already_checked_in',
+            'printer_reload': 0,
+        })
+
     service_metadata = {
         'code': code,
         'print_label': print_label,
+        'dry_print': dry_print,
         'participant_id': str(participant.id)
     }
-    service = Service(title='Event Checkin', description=f'{code}', metadata=service_metadata)
-    service.save()
-    if print_label:
-        service = Service(title='Badge Print', description=f'{code}', metadata=service_metadata)
+
+    with transaction.atomic():
+        participant.status = Participant.STATUS_ATTENDED
+        participant.save()
+
+        service = Service(title='Event Checkin', description=f'{code}', metadata=service_metadata)
         service.save()
-        status = print_raster_file_by_code(code)
+
+        if print_label:
+            service = Service(title='Badge Print', description=f'{code}', metadata=service_metadata)
+            service.save()
+
+    if print_label:
+        status = print_raster_file_by_code(
+            code,
+            dry_print=dry_print,
+            force_regenerate=dry_print,
+        )
     else:
         status = {'status': 'success', 'printer_reload': 0}
-    return JsonResponse({'first_name': participant.first_name,
-                         'last_name': participant.last_name,
-                         'company': participant.company,
-                         'status': status['status'],
-                         'printer_reload': status['printer_reload']})
+    response = {
+        'first_name': participant.first_name,
+        'last_name': participant.last_name,
+        'company': participant.company,
+        'status': status['status'],
+        'printer_reload': status['printer_reload'],
+    }
+    if print_label:
+        response['dry_print'] = status.get('dry_print', False)
+        response['png_url'] = status.get('png_url')
+        response['png_file_path'] = status.get('png_file_path')
+        response['raster_file_path'] = status.get('raster_file_path')
+    return JsonResponse(response)
 
 @api_view(['PUT'])
 def api_check_out(request):
     data = json.loads(request.body)
     code = data.get('code')
     print_label = data.get('print_label')
+    dry_print = _is_truthy(data.get('dry_print'))
     try:
-        participant = Participant.objects.get(code=code, status='Attended')
+        participant = Participant.objects.get(code=code, status=Participant.STATUS_ATTENDED)
     except Participant.DoesNotExist:
         participant = None
     if not participant:
         try:
             uuid.UUID(code)
-            participant = Participant.objects.get(id=code, status='Attended')
+            participant = Participant.objects.get(id=code, status=Participant.STATUS_ATTENDED)
         except ValueError:
             return JsonResponse({'status': 'non valid id'}, status=404)
         except Participant.DoesNotExist:
             return JsonResponse({'status': 'not found'}, status=404)
-    participant.status = 'Attending'
-    participant.save()
     service_metadata = {
         'code': code,
         'print_label': print_label,
+        'dry_print': dry_print,
         'participant_id': str(participant.id)
     }
-    service = Service(title='Event Checkout', description=f'{code}', metadata=service_metadata)
-    service.save()
-    if print_label:
-        service = Service(title='Badge Print', description=f'{code}', metadata=service_metadata)
+
+    with transaction.atomic():
+        participant.status = Participant.STATUS_ATTENDING
+        participant.save()
+
+        service = Service(title='Event Checkout', description=f'{code}', metadata=service_metadata)
         service.save()
-        status = print_raster_file_by_code(code)
+
+        if print_label:
+            service = Service(title='Badge Print', description=f'{code}', metadata=service_metadata)
+            service.save()
+
+    if print_label:
+        status = print_raster_file_by_code(
+            code,
+            dry_print=dry_print,
+            force_regenerate=dry_print,
+        )
     else:
         status = {'status': 'success', 'printer_reload': 0}
-    return JsonResponse({'status': status['status'], 'printer_reload': status['printer_reload']})
+    response = {'status': status['status'], 'printer_reload': status['printer_reload']}
+    if print_label:
+        response['dry_print'] = status.get('dry_print', False)
+        response['png_url'] = status.get('png_url')
+        response['png_file_path'] = status.get('png_file_path')
+        response['raster_file_path'] = status.get('raster_file_path')
+    return JsonResponse(response)
 
 
 def qrcode_checkin(request):
@@ -597,16 +766,40 @@ def participant_create_view(request, event_id):
         if serializer.is_valid():
             serializer.save(id=uuid.uuid4(), active=True)
             messages.success(request, 'Participant created successfully.')
-            return redirect('list_event_participant', event_id=event_id)
+            return redirect('get_my_event', event_id=event_id)
         else:
             messages.error(request, 'Error creating participant.')
-            return render(request, 'badgeprint/participant_form.html', {'errors': serializer.errors})
+            return render(request, 'badgeprint/participant_form.html', {
+                'errors': serializer.errors,
+                'events': Event.objects.all(),
+            })
     return render(request, 'badgeprint/participant_form.html', {'events': Event.objects.all()})
 
 def participant_edit(request, participant_id):
+    try:
+        participant = Participant.objects.get(id=participant_id)
+    except Participant.DoesNotExist:
+        raise Http404("Participant not found")
+
     if request.method == 'POST':
-        return redirect('list_my_event')
-    return render(request, 'badgeprint/participant_form.html', {'events': Event.objects.all()})
+        data = request.POST.copy()
+        serializer = ParticipantSerializer(participant, data=data, partial=True)
+        if serializer.is_valid():
+            serializer.save()
+            messages.success(request, 'Participant updated successfully.')
+            return redirect('get_my_event', event_id=participant.event.id)
+
+        messages.error(request, 'Error updating participant.')
+        return render(request, 'badgeprint/participant_form.html', {
+            'participant': participant,
+            'events': Event.objects.all(),
+            'errors': serializer.errors,
+        })
+
+    return render(request, 'badgeprint/participant_form.html', {
+        'participant': participant,
+        'events': Event.objects.all(),
+    })
 
 def list_my_participant(request):
     if request.method == 'POST':

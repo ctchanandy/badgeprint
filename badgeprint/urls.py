@@ -17,6 +17,7 @@ urlpatterns = [
     path(r'api/my/event/<uuid:event_id>', views.json_event_participant, name='json_event_participant'),
     path(r'api/my/event/<uuid:event_id>/stats', views.json_event_stats, name='json_event_stats'),
     path(r'api/print', views.print_raster_file, name='print_raster_file'),
+    path(r'api/print/preview', views.print_raster_file_preview, name='print_raster_file_preview'),
     path(r'api/scan_local_printers', views.api_scan_local_printers, name='api_scan_local_printers'),
     path(r'api/update_printers', views.api_update_printers, name='api_update_printers'),
     path(r'api/checkin', views.api_check_in, name='api_check_in'),

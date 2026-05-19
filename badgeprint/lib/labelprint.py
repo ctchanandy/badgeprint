@@ -14,6 +14,19 @@ BACKEND_CLASS = None
 BACKEND_STRING_DESCR = None
 
 
+def _should_show_participant_code(label_tpl):
+    if not label_tpl:
+        return False
+    return 'show-code' in str(label_tpl).lower()
+
+
+def _primary_label_tpl(label_tpl):
+    if not label_tpl:
+        return ''
+    parts = re.split(r'[\s,;|]+', str(label_tpl).strip())
+    return parts[0] if parts else ''
+
+
 def get_label_context(first_name, last_name, company, default_label_size):
     # For labels in English, it uses font 'Open Sans'.
     # For labels in non-English, it assumes Traditional Chinese font is required,
@@ -52,6 +65,10 @@ def get_label_context(first_name, last_name, company, default_label_size):
                 font_style =  'Regular'
             font_path = FONTS[font_family][font_style]
         except KeyError:
+            # Fallback to the first discovered font/style so rendering can still proceed.
+            for family_styles in FONTS.values():
+                for fallback_path in family_styles.values():
+                    return fallback_path
             raise LookupError("Could't find the font & style")
         return font_path
 
@@ -106,6 +123,15 @@ def create_label_im_62x29(**kwargs):
             width = textsize[2] + company_textsize[2] + kwargs['margin_left'] + kwargs['margin_right']
     im = Image.new('L', (width, height), 'white')
     draw = ImageDraw.Draw(im)
+
+    if _should_show_participant_code(kwargs.get('label_tpl')) and kwargs.get('code'):
+        code_font = ImageFont.truetype(kwargs['font_path'], 22)
+        code_text = str(kwargs['code'])
+        code_textsize = draw.textbbox((0, 0), code_text, font=code_font)
+        code_x = max(width - code_textsize[2] - 10, 0)
+        code_y = 6
+        draw.text((code_x, code_y), code_text, (0), font=code_font)
+
     if kwargs['orientation'] == 'standard':
         if label_type in (DIE_CUT_LABEL, ROUND_DIE_CUT_LABEL):
             vertical_offset  = (height - textsize[3] - company_textsize[3] - 10)//2
@@ -130,8 +156,7 @@ def create_label_im_62x29(**kwargs):
     try:
         im.save(f"{settings.MEDIA_ROOT}/badgeprint/labels/{kwargs['name']}.png")
     except FileNotFoundError:
-        os.mkdir(settings.MEDIA_ROOT + '/badgeprint')
-        os.mkdir(settings.MEDIA_ROOT + '/badgeprint/labels')
+        os.makedirs(f"{settings.MEDIA_ROOT}/badgeprint/labels", exist_ok=True)
         im.save(f"{settings.MEDIA_ROOT}/badgeprint/labels/{kwargs['name']}.png")
     return im
 
@@ -159,6 +184,15 @@ def create_label_im_62x100(**kwargs):
             width = textsize[2] + company_textsize[2] + kwargs['margin_left'] + kwargs['margin_right']
     im = Image.new('L', (width, height), 'white')
     draw = ImageDraw.Draw(im)
+
+    if _should_show_participant_code(kwargs.get('label_tpl')) and kwargs.get('code'):
+        code_font = ImageFont.truetype(kwargs['font_path'], 30)
+        code_text = str(kwargs['code'])
+        code_textsize = draw.textbbox((0, 0), code_text, font=code_font)
+        code_x = max(width - code_textsize[2] - 12, 0)
+        code_y = 10
+        draw.text((code_x, code_y), code_text, (0), font=code_font)
+
     if kwargs['orientation'] == 'standard':
         if label_type in (DIE_CUT_LABEL, ROUND_DIE_CUT_LABEL):
             vertical_offset  = (height - textsize[3] - company_textsize[3] - 10)//2
@@ -185,9 +219,10 @@ def create_label_im_62x100(**kwargs):
     company_offset = company_horizontal_offset, company_vertical_offset
     draw.multiline_text(company_offset, kwargs['company'], (0), font=company_font, align=kwargs['align'])
     draw.line((3, 10, width - 3, 10), fill=0, width=3)
-    if re.search('^type-', kwargs['label_tpl']):
-        if re.search('^type-non-', kwargs['label_tpl']):
-            label_tpl = re.sub('^type-non-', '', kwargs['label_tpl'])
+    primary_tpl = _primary_label_tpl(kwargs.get('label_tpl'))
+    if re.search('^type-', primary_tpl):
+        if re.search('^type-non-', primary_tpl):
+            label_tpl = re.sub('^type-non-', '', primary_tpl)
             ticket_type = kwargs['ticket_type']
             if label_tpl != ticket_type:
                 ticket_type = ticket_type.upper()
@@ -216,8 +251,7 @@ def create_label_im_62x100(**kwargs):
     try:
         im.save(f"{settings.MEDIA_ROOT}/badgeprint/labels/{kwargs['name']}.png")
     except FileNotFoundError:
-        os.mkdir(settings.MEDIA_ROOT + '/badgeprint')
-        os.mkdir(settings.MEDIA_ROOT + '/badgeprint/labels')
+        os.makedirs(f"{settings.MEDIA_ROOT}/badgeprint/labels", exist_ok=True)
         im.save(f"{settings.MEDIA_ROOT}/badgeprint/labels/{kwargs['name']}.png")
     return im
 
@@ -232,7 +266,7 @@ def print_text(**data):
     DEFAULT_ORIENTATION = data['orientation'] # "rotated"
 
     FONTS = get_fonts()
-    if font_folder:
+    if font_folder and os.path.isdir(font_folder):
         FONTS.update(get_fonts(font_folder))
 
     try:
@@ -250,6 +284,7 @@ def print_text(**data):
         context['name'] = context['first_name']
 
     context['event_name'] = data['event_name']
+    context['code'] = data['code']
     context['logo'] = data['logo']
     context['label_tpl'] = data['label_tpl']
     context['ticket_type'] = data['ticket_type']
@@ -321,7 +356,13 @@ def get_fonts(folder=None):
         cmd = ['fc-scan', '--format', '"%{file}:%{family}:style=%{style}\n"', folder]
     else:
         cmd = ['fc-list', ':', 'file', 'family', 'style']
-    for line in subprocess.check_output(cmd).decode('utf-8').split("\n"):
+    try:
+        output = subprocess.check_output(cmd).decode('utf-8')
+    except (subprocess.CalledProcessError, FileNotFoundError):
+        logger.warning('Font scan command failed for folder=%s', folder)
+        return fonts
+
+    for line in output.split("\n"):
         logger.debug(line)
         line.strip()
         if not line: continue

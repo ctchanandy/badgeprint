@@ -15,8 +15,11 @@ Checkin
         const output = document.getElementById('output');
         const startButton = document.getElementById('startButton');
         let stream = null;
+        let isRequestInFlight = false;
         let lastScanTime = 0;
-        const scanCooldown = 2000; // 2 seconds cooldown between scans
+        let lastDecodeTime = 0;
+        const scanCooldown = 1000; // 1 second cooldown between accepted scans
+        const decodeInterval = 100; // decode every 100ms to reduce CPU and jitter
 
         function getCookie(name) {
             let cookieValue = null;
@@ -72,15 +75,22 @@ Checkin
         function scanQRCode() {
             if (!stream) return;
 
+            const currentTime = Date.now();
+            if (currentTime - lastDecodeTime < decodeInterval) {
+                requestAnimationFrame(scanQRCode);
+                return;
+            }
+            lastDecodeTime = currentTime;
+
             ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
             const imageData = ctx.getImageData(0, 0, canvas.width, canvas.height);
             const code = jsQR(imageData.data, imageData.width, imageData.height);
-            const currentTime = Date.now();
             const headers = { 'Content-Type': 'application/json' };
 
-            if (code && (currentTime - lastScanTime > scanCooldown)) {
+            if (code && !isRequestInFlight && (currentTime - lastScanTime > scanCooldown)) {
                 // QR code detected, process it without stopping the camera
                 lastScanTime = currentTime;
+                isRequestInFlight = true;
                 const scanTime = formatCurrentTime();
                 output.innerHTML = '<p>Processing check-in...</p>';
 
@@ -95,29 +105,32 @@ Checkin
                     body: JSON.stringify({ code: code.data })
                 })
                 .then(response => {
-                    if (!response.ok) {
-                        if (response.status === 404) {
-                            output.innerHTML = '<p style="color: orange;"><strong>${data.status}</strong></p>';
-                            setTimeout(() => { output.innerHTML = ''; }, 5000);
-                            return Promise.reject(new Error('not found'));
-                        }
-                        throw new Error(`HTTP ${response.status}`);
-                    }
-                    return response.json();
+                    return response.json().then(data => ({ ok: response.ok, status: response.status, data }));
                 })
-                .then(data => {
+                .then(({ ok, status, data }) => {
                     console.log('data', data);
-                    if (data.error) {
-                        if (data.status) {
-                            output.innerHTML = `<p style="color: red;">Error: ${data.status}</p>`;
+                    if (!ok) {
+                        if (data && data.status === 'not found') {
+                            output.innerHTML = `<p style="color: red;"><strong>Participant not found.</strong></p>`;
+                        } else if (data && data.status === 'non valid id') {
+                            output.innerHTML = `<p style="color: red;"><strong>Invalid QR code.</strong></p>`;
+                        } else if (data && data.status === 'missing code') {
+                            output.innerHTML = `<p style="color: red;"><strong>Empty QR content.</strong></p>`;
                         } else {
-                            output.innerHTML = `<p style="color: red;">Error: ${data.error}</p>`;
+                            output.innerHTML = `<p style="color: red;"><strong>Error: HTTP ${status}</strong></p>`;
                         }
+                    } else if (data.status === 'already_checked_in') {
+                        output.innerHTML = `
+                            <p style="color: #8a6d3b;"><strong>Already Checked In</strong></p>
+                            <p>${data.first_name} ${data.last_name}</p>
+                            <p>${data.company || ''}</p>
+                            <p>${scanTime}</p>
+                        `;
                     } else {
                         output.innerHTML = `
                             <p><strong>Check-In Successful!</strong></p>
                             <p>${data.first_name} ${data.last_name}</p>
-                            <p>${data.company}</p>
+                            <p>${data.company || ''}</p>
                             <p>${scanTime}</p>
                         `;
                     }
@@ -131,6 +144,9 @@ Checkin
                     setTimeout(() => {
                         output.innerHTML = '';
                     }, 5000);
+                })
+                .finally(() => {
+                    isRequestInFlight = false;
                 });
             }
 
@@ -148,7 +164,14 @@ Checkin
     </script>
 {% endblock %}
 {% block content %}
-<div class="container col-md-4">
+<div class="container col-md-4 checkin-page">
+{% if request.GET.event_id %}
+<p><a class="btn btn-default btn-sm" href="{% url 'get_event' event_id=request.GET.event_id %}">Back to Event</a></p>
+{% elif user.is_authenticated %}
+<p><a class="btn btn-default btn-sm" href="{% url 'list_my_event' %}">Back to Events</a></p>
+{% else %}
+<p><a class="btn btn-default btn-sm" href="{% url 'list_all_event' %}">Back to Events</a></p>
+{% endif %}
 <h1>Checkin</h1>
 <video id="video" width="300" height="300" style="display: none;"></video>
 <canvas id="canvas" width="300" height="300"></canvas>
