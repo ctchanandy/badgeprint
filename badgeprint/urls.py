@@ -3,6 +3,7 @@ from . import views
 
 urlpatterns = [
     path(r'my/<uuid:event_id>/participant/', views.participant_create_view, name='participant_create_view'),
+    path(r'my/<uuid:event_id>/qr-zip/', views.download_event_qr_zip, name='download_event_qr_zip'),
     path(r'my/<uuid:event_id>/reset-checkin/', views.event_checkinreset, name='event_checkinreset'),
     path(r'my/<uuid:event_id>', views.get_event, name='get_my_event'),
     path(r'my/', views.list_my_event, name='list_my_event'),

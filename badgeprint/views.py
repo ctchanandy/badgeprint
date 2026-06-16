@@ -1,5 +1,5 @@
 from django.shortcuts import render, redirect, Http404
-from django.http import HttpResponse, HttpResponseRedirect, JsonResponse
+from django.http import HttpResponse, HttpResponseRedirect, JsonResponse, FileResponse
 from django.core.cache import cache
 from django.core.exceptions import ObjectDoesNotExist, ValidationError
 from django.conf import settings
@@ -20,6 +20,10 @@ from .lib.labelprint import print_text, send_raster_file_to_printer
 from .lib.brotherql import BrotherQLPrinter
 from .serializers import ParticipantSerializer, PrinterSerializer
 import json, os, requests, uuid, time
+import csv
+import io
+import re
+import zipfile
 
 
 def _get_user_printer(user, ticket_type=None):
@@ -53,6 +57,68 @@ def _media_artifact_paths(code, label):
         'png_url': png_url,
         'raster_url': raster_url,
     }
+
+
+def _resolve_participant_by_identifier(code_or_id):
+    try:
+        participant = Participant.objects.get(code=code_or_id)
+        return participant
+    except Participant.DoesNotExist:
+        pass
+
+    try:
+        return Participant.objects.get(id=code_or_id)
+    except (Participant.DoesNotExist, ValueError, ValidationError):
+        return None
+
+
+def _select_cached_printer(printers, event_id=None):
+    if not printers:
+        return None
+
+    if event_id:
+        event_id = str(event_id)
+        event_printers = [p for p in printers if str(p.get('event') or '') == event_id]
+        if event_printers:
+            return event_printers[0]
+
+    shared_printers = [p for p in printers if not p.get('event')]
+    if shared_printers:
+        return shared_printers[0]
+
+    return printers[0]
+
+
+def _sanitize_filename(value):
+    cleaned = re.sub(r"[^A-Za-z0-9._-]+", "_", str(value).strip())
+    return cleaned or "participant"
+
+
+def _participant_qr_payload(participant):
+    return participant.code if participant.code else str(participant.id)
+
+
+def _participant_qr_filename(participant, payload):
+    human = f"{participant.first_name}_{participant.last_name}".strip("_")
+    slug = _sanitize_filename(human if human else payload)
+    return f"{slug}_{payload}.png"
+
+
+def _generate_qr_png_bytes(payload, box_size=14, border=4):
+    import qrcode
+
+    qr = qrcode.QRCode(
+        version=None,
+        error_correction=qrcode.constants.ERROR_CORRECT_M,
+        box_size=box_size,
+        border=border,
+    )
+    qr.add_data(payload)
+    qr.make(fit=True)
+    image = qr.make_image(fill_color="black", back_color="white")
+    png_buffer = io.BytesIO()
+    image.save(png_buffer, format='PNG')
+    return png_buffer.getvalue()
 
 def list_all_event(request):
     # List all events
@@ -121,6 +187,63 @@ def get_event(request, event_id):
         return render(request, 'badgeprint/event.html', {'id': event_id,
                                                         'event_name': event.name,
                                                         'event_id': event.id})
+
+
+def download_event_qr_zip(request, event_id):
+    if not request.user.is_authenticated:
+        raise Http404("Authentication is required.")
+
+    try:
+        event = Event.objects.get(id=event_id)
+    except Event.DoesNotExist:
+        raise Http404("Event not found")
+
+    participants = Participant.objects.filter(event=event).order_by('first_name', 'last_name', 'email', 'id')
+    if not participants.exists():
+        messages.warning(request, 'No participants found for this event.')
+        return HttpResponseRedirect(reverse('get_my_event', kwargs={'event_id': event.id}))
+
+    zip_buffer = io.BytesIO()
+    manifest_buffer = io.StringIO()
+    manifest_writer = csv.DictWriter(
+        manifest_buffer,
+        fieldnames=[
+            'event_id',
+            'event_code',
+            'participant_id',
+            'participant_code',
+            'email',
+            'status',
+            'qr_payload',
+            'file_name',
+        ],
+    )
+    manifest_writer.writeheader()
+
+    try:
+        with zipfile.ZipFile(zip_buffer, 'w', compression=zipfile.ZIP_DEFLATED) as archive:
+            for participant in participants:
+                payload = _participant_qr_payload(participant)
+                file_name = _participant_qr_filename(participant, payload)
+                archive.writestr(file_name, _generate_qr_png_bytes(payload))
+                manifest_writer.writerow({
+                    'event_id': str(event.id),
+                    'event_code': event.code or '',
+                    'participant_id': str(participant.id),
+                    'participant_code': participant.code or '',
+                    'email': participant.email or '',
+                    'status': participant.status,
+                    'qr_payload': payload,
+                    'file_name': file_name,
+                })
+
+            archive.writestr('manifest.csv', manifest_buffer.getvalue().encode('utf-8'))
+    except ModuleNotFoundError:
+        return JsonResponse({'status': "Missing dependency 'qrcode'. Install from requirements.txt"}, status=500)
+
+    zip_buffer.seek(0)
+    zip_name = f"participant_qr_{_sanitize_filename(event.code or event.id)}.zip"
+    return FileResponse(zip_buffer, as_attachment=True, filename=zip_name)
 
 
 def json_event_participant(request, event_id):
@@ -305,14 +428,8 @@ def badgeprint_logoff(request):
 
 
 def create_label(code, printer_override=None):
-    try:
-        participant = Participant.objects.get(code=code)
-    except Participant.DoesNotExist:
-        participant = None
-    try:
-        if not participant:
-            participant = Participant.objects.get(id=code)
-    except (Participant.DoesNotExist, ValueError, ValidationError):
+    participant = _resolve_participant_by_identifier(code)
+    if not participant:
         return {'status': 'not found'}
     printer = printer_override
     if not printer:
@@ -324,7 +441,9 @@ def create_label(code, printer_override=None):
                 printers = cache.get('badgeprint_printers')
             else:
                 return {'status': 'no printer found'}
-        printer = printers[0]
+        printer = _select_cached_printer(printers, participant.event_id)
+        if not printer:
+            return {'status': 'no printer found'}
     print(f"printer = {printer}")
     data = {
         'code': participant.code,
@@ -353,7 +472,7 @@ def create_label(code, printer_override=None):
     return {'status': str(print_result)}
 
 def load_all_printer():
-    printers = Printer.objects.all()
+    printers = Printer.objects.filter(active=True)
     serializer = PrinterSerializer(printers, many=True)
     if not printers:
         return False
@@ -363,13 +482,15 @@ def load_all_printer():
 def print_raster_file_by_code(code, dry_print=False, force_regenerate=False):
     printer_reload = False
     printers = cache.get('badgeprint_printers')
+    participant = _resolve_participant_by_identifier(code)
+    event_id = participant.event_id if participant else None
     printer = None
     if not printers or force_regenerate:
         printer_reload = True
         if load_all_printer():
             printers = cache.get('badgeprint_printers')
     if printers:
-        printer = printers[0]
+        printer = _select_cached_printer(printers, event_id)
     elif dry_print:
         # Fallback virtual profile so preview can generate PNG/raster without hardware.
         printer = {
